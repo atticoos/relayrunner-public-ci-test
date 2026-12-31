@@ -1,0 +1,64 @@
+name: Windows isolation probe
+# What a hosted Windows runner allows for testing isolated jobs. Branch only.
+on:
+  push:
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      WSL_UTF8: 1
+    steps:
+      - name: Machine
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber, OperatingSystemSKU, TotalVisibleMemorySize
+          Get-CimInstance Win32_ComputerSystem | Format-List Manufacturer, Model, HypervisorPresent, NumberOfLogicalProcessors
+          Get-CimInstance Win32_Processor | Format-List Name, VirtualizationFirmwareEnabled, SecondLevelAddressTranslationExtensions, VMMonitorModeExtensions
+          whoami /user; whoami /groups | Select-String 'Label|Administrators'
+          Get-WindowsOptionalFeature -Online | Where-Object FeatureName -match 'Hyper|VirtualMachine|Subsystem|Container|Sandbox' | Format-Table FeatureName, State
+          Get-Service vmcompute, hns, docker, WSLService -ErrorAction SilentlyContinue | Format-Table Name, Status
+          exit 0
+      - name: WSL as it comes
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          wsl --version; wsl --status; wsl -l -v; Get-Command wslc -ErrorAction SilentlyContinue | Format-List Source
+          exit 0
+      - name: Update WSL
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          wsl --install --no-distribution --web-download; "install exit $LASTEXITCODE"
+          wsl --update --web-download; "update exit $LASTEXITCODE"
+          wsl --version
+          Get-ChildItem 'C:\Program Files\WSL' -Filter *.exe | Select-Object Name, Length
+          exit 0
+      - name: wslc
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          $env:Path += ';C:\Program Files\WSL'
+          wslc --version
+          wslc --help
+          wslc run --help
+          foreach ($c in 'network','system','settings','volume') { "== $c"; wslc $c --help }
+          "== run"
+          Measure-Command { wslc run --rm alpine sh -c 'uname -a; id; nproc; free -m; mount; ls /mnt; cat /proc/self/status | grep Cap' | Out-Host } | Select-Object TotalSeconds
+          "exit $LASTEXITCODE"
+          exit 0
+      - name: Windows containers
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          docker version; docker info --format '{{.OSType}} {{.Isolation}}'; docker images
+          docker run --rm --isolation=hyperv mcr.microsoft.com/windows/nanoserver:ltsc2022 cmd /c ver; "hyperv exit $LASTEXITCODE"
+          exit 0
