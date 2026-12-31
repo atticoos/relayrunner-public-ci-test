@@ -5,6 +5,7 @@ on:
 permissions: {}
 jobs:
   wslc:
+    if: contains(github.event.head_commit.message, '[wslc]')
     runs-on: windows-2025
     timeout-minutes: 25
     defaults:
@@ -93,7 +94,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           'my private file' | Set-Content $env:USERPROFILE\private.txt
-          $pw = 'Pr0be!' + [guid]::NewGuid().ToString('N').Substring(0,16)
+          $pw = 'Pr0be!' + [guid]::NewGuid().ToString('N').Substring(0,7)
           net user rrjob $pw /add /passwordreq:yes; net localgroup Users rrjob /add 2>$null
           $sid = (Get-LocalUser rrjob).SID.Value
           New-Item -ItemType Directory C:\rrjob | Out-Null; icacls C:\rrjob /inheritance:r /grant "rrjob:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
