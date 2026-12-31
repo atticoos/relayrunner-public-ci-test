@@ -5,9 +5,8 @@ on:
 permissions: {}
 jobs:
   wslc:
-    if: contains(github.event.head_commit.message, '[wslc]')
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 15
     defaults:
       run:
         shell: pwsh
@@ -16,105 +15,36 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      - name: Sessions and settings
+      - name: Name lookups
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          wslc system session --help; foreach ($c in 'list','create','start','enter','shell','terminate') { "== session $c"; wslc system session $c --help 2>&1 | Select-Object -Skip 3 }
-          foreach ($c in 'list','stats','remove','network create','volume create','build','inspect') { "== $c"; wslc @($c -split ' ') --help 2>&1 | Select-Object -Skip 3 }
-          wslc info; wslc system info
-          $env:EDITOR='cmd /c type'; Get-ChildItem -Recurse $env:LOCALAPPDATA\wslc, $env:LOCALAPPDATA\Microsoft\wslc, $env:USERPROFILE\.wslc* -ErrorAction SilentlyContinue | Select-Object FullName, Length
+          wslc network create relayrunner-slot-1
+          foreach ($n in 'bridge','relayrunner-slot-1') { "== $n"; wslc run --rm --network $n alpine sh -c 'grep -v ^# /etc/resolv.conf; time nslookup github.com 2>&1 | tail -4; ip route' 2>&1 | Select-Object -Last 14 }
           exit 0
       - name: Build the job image
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $t = Measure-Command { wslc build --tag relayrunner-runner:probe .github/probe 2>&1 | Tee-Object build.log | Out-Null }; Get-Content build.log -Tail 6; "build seconds $($t.TotalSeconds)"
-          wslc images
-          Get-ChildItem -Recurse $env:LOCALAPPDATA -Include *.vhdx,*.yaml -ErrorAction SilentlyContinue | Select-Object FullName, Length
-          Get-ChildItem -Recurse $env:LOCALAPPDATA -Include settings.yaml,*wslc*.yaml -ErrorAction SilentlyContinue | Get-Content
-          exit 0
+        run: wslc build --tag relayrunner-runner:probe .github/probe 2>&1 | Select-Object -Last 2
       - name: Run it as a job
         timeout-minutes: 6
-        env:
-          PROBE_SECRET: s3cr3t
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           New-NetFirewallRule -DisplayName probe -Direction Inbound -LocalPort 8099 -Protocol TCP -Action Allow | Out-Null
           $http = Start-Process python -ArgumentList '-m','http.server','8099','--bind','0.0.0.0' -PassThru
           $ips = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object IPAddress -ne '127.0.0.1').IPAddress -join ' '
-          "host ips: $ips"
-          New-Item -ItemType Directory -Force cache | Out-Null; 'hello' | Set-Content cache/seed.txt
-          wslc network create --label app.relayrunner=1 relayrunner-slot-1; wslc network create relayrunner-slot-2; wslc network list
-          $common = @('--cpus','2','--memory','4g','--network','relayrunner-slot-1','--user','0','--shm-size','1g','-e','PROBE_SECRET','-e',"HOSTIPS=$ips",'-v',"$PWD\.github\probe:/probe:ro")
-          foreach ($cap in 'ALL') {
-            "######## firewall inside, cap $cap"
-            $t = Measure-Command { wslc run --rm --name relayrunner-rt-1 @common --cap-add $cap relayrunner-runner:probe /usr/local/bin/relayrunner-start bash /probe/inside.sh 2>&1 | Out-Host }; "exit $LASTEXITCODE, $($t.TotalSeconds)s"
-          }
-          "######## local network allowed"
-          wslc run --rm @common -e RELAYRUNNER_LOCAL_NETWORK=1 --cap-add ALL relayrunner-runner:probe /usr/local/bin/relayrunner-start bash /probe/inside.sh 2>&1 | Select-String -Context 0,4 'LAN/host' | Out-Host
-          "######## start time"
-          1..3 | ForEach-Object { (Measure-Command { wslc run --rm alpine true }).TotalSeconds }
-          Stop-Process $http
-          exit 0
-      - name: Escape, mounts, neighbours
-        timeout-minutes: 6
+          Start-Sleep 2; "host itself:"; curl.exe -s -o NUL -w '%{http_code}' "http://$($ips.Split(' ')[0]):8099/"; ''
+          $dns = (wslc run --rm alpine sh -c 'awk "/^nameserver/{print \$2}" /etc/resolv.conf') -join ' '; "dns: $dns"
+          $common = @('--cpus','2','--memory','4g','--network','relayrunner-slot-1','--user','0','--shm-size','1g','--cap-add','ALL','-e',"HOSTIPS=$ips",'-e',"RELAYRUNNER_DNS=$dns",'-v',"$PWD\.github\probe:/probe:ro")
+          "######## firewall on"; $t = Measure-Command { wslc run --rm @common relayrunner-runner:probe /usr/local/bin/relayrunner-start bash /probe/inside.sh 2>&1 | Out-Host }; "exit $LASTEXITCODE, $($t.TotalSeconds)s"
+          "######## local network allowed"; wslc run --rm @common -e RELAYRUNNER_LOCAL_NETWORK=1 relayrunner-runner:probe /usr/local/bin/relayrunner-start bash /probe/inside.sh 2>&1 | Select-Object -First 24
+          "######## removes the inside firewall through sudo, then tries the host"
+          wslc run --rm @common relayrunner-runner:probe /usr/local/bin/relayrunner-start bash -c 'docker run --rm --privileged --network host --pid host alpine sh -c "apk add -q nftables; nft delete table inet relayrunner; wget -T 4 -qO- http://$(echo $HOSTIPS|cut -d\  -f1):8099/ | head -3"; for a in $HOSTIPS; do curl -sS -m 4 -o /dev/null -w "$a %{http_code}\n" http://$a:8099/; done' 2>&1 | Select-Object -Last 8
+          Stop-Process $http; exit 0
+      - name: Standard account runs wslc
+        timeout-minutes: 4
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          "== privileged container looks around the VM"
-          wslc run --rm --user 0 --cap-add ALL -v "$PWD\.github\probe:/probe:ro" alpine sh /probe/escape.sh 2>&1
-          "== read-only and writable mounts"
-          wslc run --rm -v "$PWD\cache:/c:ro" alpine sh -c 'cat /c/seed.txt; echo x > /c/new; ls -la /c; mount | grep " /c "' 2>&1
-          wslc run --rm -v "$PWD\cache:/c" alpine sh -c 'echo x > /c/new; ln -s new /c/link; chown 1001 /c/new; ls -la /c' 2>&1
-          wslc run --rm --mount "type=bind,source=$PWD\cache,target=/c,readonly" alpine ls /c 2>&1
-          "== neighbours on different networks"
-          wslc run -d --name n1 --network relayrunner-slot-1 alpine sh -c 'while true; do echo hi | nc -l -p 9000; done' 2>&1
-          $ip = (wslc inspect n1 | ConvertFrom-Json)[0]; $ip | ConvertTo-Json -Depth 8 | Select-String 'IPAddress|Gateway'
-          $a = ((wslc exec n1 ip -4 addr show eth0) -join ' ') -replace '.*inet ([0-9.]+)/.*','$1'; "n1 at $a"
-          "same net:"; wslc run --rm --network relayrunner-slot-1 alpine sh -c "nc -w 3 $a 9000; echo rc `$?" 2>&1
-          "other net:"; wslc run --rm --network relayrunner-slot-2 alpine sh -c "nc -w 3 $a 9000; echo rc `$?" 2>&1
-          "== stats and list"; wslc stats --help | Select-String 'format|stream'; wslc stats --no-stream --format json n1 2>&1; wslc list --all --format json 2>&1; wslc list --all --quiet
-          "== client killed"
-          $p = Start-Process wslc -ArgumentList 'run','--rm','--name','n2','alpine','sleep','300' -PassThru; Start-Sleep 5; Stop-Process -Force $p; Start-Sleep 3; wslc list --all
-          wslc remove --force n1 n2; "rm exit $LASTEXITCODE"; wslc list --all
-          "== processes and memory"; Get-Process vmmem*, wslc*, vmwp -ErrorAction SilentlyContinue | Format-Table Name, Id, @{n='MB';e={[int]($_.WS/1MB)}}
-          wsl --shutdown; wslc list --all; "after wsl --shutdown exit $LASTEXITCODE"
-          exit 0
-
-  account:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, windows-11-arm]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - name: Run as a separate standard account
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          'my private file' | Set-Content $env:USERPROFILE\private.txt
           $pw = 'Pr0be!' + [guid]::NewGuid().ToString('N').Substring(0,7)
-          net user rrjob $pw /add /passwordreq:yes; net localgroup Users rrjob /add 2>$null
-          $sid = (Get-LocalUser rrjob).SID.Value
-          New-Item -ItemType Directory C:\rrjob | Out-Null; icacls C:\rrjob /inheritance:r /grant "rrjob:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
-          # LAN and host off, internet on, for this account only
-          New-NetFirewallRule -DisplayName rrjob-lan -Direction Outbound -Action Block -RemoteAddress 10.0.0.0/8,100.64.0.0/10,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16 -LocalUser "D:(A;;CC;;;$sid)" | Format-List DisplayName, Enabled
-          Set-NetFirewallProfile -All -Enabled True
-          @"
-          whoami
-          "profile: `$env:USERPROFILE"
-          "read owner's file:"; try { Get-Content '$env:USERPROFILE\private.txt' -ErrorAction Stop } catch { "denied: `$(`$_.Exception.Message)" }
-          "list owner's profile:"; try { Get-ChildItem '$env:USERPROFILE' -ErrorAction Stop | Select-Object -First 3 } catch { "denied" }
-          "write C:\:"; try { 'x' | Set-Content C:\x.txt -ErrorAction Stop; 'WROTE' } catch { 'denied' }
-          "mkdir C:\:"; try { New-Item -ItemType Directory C:\rrmade -ErrorAction Stop | Out-Null; 'MADE' } catch { 'denied' }
-          "owner's processes visible:"; (Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Measure-Object).Count
-          "tools:"; git --version; node --version; & 'C:\Program Files\PowerShell\7\pwsh.exe' --version
-          "internet:"; curl.exe -s -m 10 -o NUL -w '%{http_code}' https://github.com; ''
-          "metadata (link-local):"; curl.exe -s -m 5 -o NUL -w '%{http_code}' -H 'Metadata: true' 'http://169.254.169.254/metadata/instance?api-version=2021-02-01'; ''
-          "@ | Set-Content C:\rrjob\t.ps1
-          $cred = [pscredential]::new('rrjob', (ConvertTo-SecureString $pw -AsPlainText -Force))
-          "owner reaches metadata:"; curl.exe -s -m 5 -o NUL -w '%{http_code}' -H 'Metadata: true' 'http://169.254.169.254/metadata/instance?api-version=2021-02-01'; ''
-          $p = Start-Process powershell -Credential $cred -LoadUserProfile -WorkingDirectory C:\rrjob -ArgumentList '-ExecutionPolicy','Bypass','-File','C:\rrjob\t.ps1' -RedirectStandardOutput C:\rrjob\out.txt -RedirectStandardError C:\rrjob\err.txt -PassThru -Wait
-          "exit $($p.ExitCode)"; Get-Content C:\rrjob\out.txt, C:\rrjob\err.txt
-          exit 0
+          net user rruser $pw /add | Out-Null; New-Item -ItemType Directory C:\rr | Out-Null; icacls C:\rr /grant "rruser:(OI)(CI)F" | Out-Null
+          'whoami /groups | findstr /i "Administrators Label"; & "C:\Program Files\WSL\wslc.exe" run --rm alpine uname -a' | Set-Content C:\rr\t.ps1
+          $cred = [pscredential]::new('rruser', (ConvertTo-SecureString $pw -AsPlainText -Force))
+          $p = Start-Process powershell -Credential $cred -LoadUserProfile -WorkingDirectory C:\rr -ArgumentList '-ExecutionPolicy','Bypass','-File','C:\rr\t.ps1' -RedirectStandardOutput C:\rr\out.txt -RedirectStandardError C:\rr\err.txt -PassThru -Wait
+          Get-Content C:\rr\out.txt, C:\rr\err.txt | Select-Object -Last 15; exit 0
