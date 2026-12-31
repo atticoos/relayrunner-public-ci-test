@@ -5,86 +5,54 @@ on:
 permissions: {}
 jobs:
   image:
-    strategy:
-      matrix:
-        include: [{os: ubuntu-24.04, arch: x64}]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -q -t relayrunner-runner:probe .github/probe && docker save relayrunner-runner:probe -o image.tar && ls -lh image.tar
+      - run: docker build -q -t relayrunner-runner:probe .github/probe && docker save relayrunner-runner:probe -o image.tar
       - uses: actions/upload-artifact@v4
-        with: {name: "image-${{ matrix.arch }}", path: image.tar, retention-days: 1, compression-level: 1}
-  microsandbox:
+        with: {name: image-x64, path: image.tar, retention-days: 1, compression-level: 1}
+  start-time:
     needs: image
-    strategy:
-      fail-fast: false
-      matrix:
-        include: [{os: windows-2025, arch: x64, part: job}, {os: windows-2025, arch: x64, part: life}, {os: windows-2022, arch: x64, part: account}]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: pwsh
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults: {run: {shell: pwsh}}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: {name: "image-${{ matrix.arch }}"}
-      - name: Install
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          npm i -g microsandbox@0.8.7 2>&1 | Select-Object -Last 3
+        with: {name: image-x64}
+      - run: |
+          npm i -g microsandbox@0.8.7 2>&1 | Select-Object -Last 1
           Split-Path (Get-ChildItem (npm root -g) -Recurse -Filter msb.exe | Select-Object -First 1).FullName | Add-Content $env:GITHUB_PATH
-          msb --version; msb doctor 2>&1; exit 0
-      - name: Small image
-        timeout-minutes: 4
-        run: (Get-Command msb).Source; msb.exe run --no-tty --no-stdin alpine -- uname -a
-      - name: Load the job image
-        if: matrix.part != 'account'
-        timeout-minutes: 8
-        run: |
-          $t = Measure-Command { msb.exe load --input image.tar --materialize flat 2>&1 | Select-Object -Last 3 | Out-Host }; "load $($t.TotalSeconds)s exit $LASTEXITCODE"
-          msb.exe image ls 2>&1
-      - name: Run it as a job
-        if: matrix.part == 'job'
-        timeout-minutes: 8
-        run: |
+      - run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          New-NetFirewallRule -DisplayName probe -Direction Inbound -LocalPort 8099 -Protocol TCP -Action Allow | Out-Null
-          $http = Start-Process python -ArgumentList '-m','http.server','8099','--bind','0.0.0.0' -PassThru
-          $ips = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object IPAddress -ne '127.0.0.1').IPAddress -join ' '
-          Start-Sleep 2; "host itself:"; curl.exe -s -o NUL -w '%{http_code}' "http://$($ips.Split(' ')[0]):8099/"; ''
-          $common = @('--no-tty','--no-stdin','-c','2','-m','4G','--root-disk','flat:20G','-e',"HOSTIPS=$ips",'-e','PROBE_SECRET=x','-v',"$PWD\.github\probe:/probe:ro")
-          $end = @('relayrunner-runner:probe','--','/usr/local/bin/relayrunner-start')
-          "######## start time"; foreach ($i in 1..3) { (Measure-Command { msb.exe run --no-tty --no-stdin -c 2 -m 4G --root-disk flat:20G relayrunner-runner:probe -- true 2>&1 | Out-Host }).TotalSeconds }
-          "######## job, host-side network rules only"; msb.exe run @common -e RELAYRUNNER_LOCAL_NETWORK=1 @end bash /probe/inside.sh 2>&1
-          "######## job, our inside firewall too"; msb.exe run @common @end bash /probe/inside.sh 2>&1 | Select-Object -First 25
-          "######## root in the VM tries to get out"; msb.exe run @common -e RELAYRUNNER_LOCAL_NETWORK=1 @end sudo -E bash /probe/root.sh 2>&1
-          "######## local network allowed"; msb.exe run @common --net 'public,private,host' -e RELAYRUNNER_LOCAL_NETWORK=1 @end bash -c 'for a in $HOSTIPS; do curl -sS -m 4 -o /dev/null -w "$a %{http_code}\n" http://$a:8099/; done' 2>&1
-          Stop-Process $http; exit 0
-      - name: Two at once, stop and clean up
-        if: matrix.part == 'life'
-        timeout-minutes: 5
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($i in 1,2) { msb.exe run -d --name rr$i -c 2 -m 3G --root-disk flat:20G relayrunner-runner:probe -- /usr/local/bin/relayrunner-start sleep 300 2>&1 }
-          Start-Sleep 15; msb.exe ls 2>&1
-          msb.exe exec rr1 -- sh -c 'hostname; ip -4 -o addr; free -m | sed -n 2p' 2>&1; msb.exe exec rr2 -- sh -c 'hostname; ip -4 -o addr' 2>&1
-          Get-Process msb* | Select-Object Id, ProcessName, WorkingSet64 | Format-Table
-          foreach ($i in 1,2) { (Measure-Command { msb.exe rm -f rr$i 2>&1 | Out-Host }).TotalSeconds }; msb.exe ls 2>&1
-          "== client killed mid-job"
-          $c = Start-Process cmd -ArgumentList '/c','msb.exe run --no-tty --no-stdin --name rr3 alpine -- sleep 200' -PassThru; Start-Sleep 12
-          taskkill /T /F /PID $c.Id 2>&1; Start-Sleep 3; msb.exe ls 2>&1; Get-Process msb* | Select-Object Id, ProcessName | Format-Table; msb.exe rm -f rr3 2>&1; exit 0
-      - name: As a standard account
-        if: matrix.part == 'account'
-        timeout-minutes: 6
+          $t = Measure-Command { msb.exe load --input image.tar --materialize all 2>&1 | Out-Host }; "load $($t.TotalSeconds)s"
+          function T($name, $a) { foreach ($i in 1..3) { "$name $((Measure-Command { msb.exe run --no-tty --no-stdin -c 2 -m 4G @a relayrunner-runner:probe -- true 2>&1 | Out-Host }).TotalSeconds)s" } }
+          T 'layered' @('--root-disk','20G')
+          T 'layered + docker disk' @('--root-disk','20G','--mount-owned','/var/lib/docker:kind=disk,size=20G')
+          T 'flat 20G' @('--root-disk','flat:20G')
+          "######## docker in a layered job"
+          msb.exe run --no-tty --no-stdin -c 2 -m 4G --root-disk 20G --mount-owned '/var/lib/docker:kind=disk,size=20G' -e RELAYRUNNER_LOCAL_NETWORK=1 relayrunner-runner:probe -- /usr/local/bin/relayrunner-start bash -c 'docker run --rm hello-world >/tmp/o 2>&1; echo "run exit $?"; grep Hello /tmp/o; printf "FROM alpine\nRUN apk add -q curl\n" | docker build -q - ; echo "build exit $?"; df -h / /var/lib/docker; time (cd /tmp && npm init -y >/dev/null && npm i -s typescript eslint)' 2>&1
+          exit 0
+  standard-account:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults: {run: {shell: pwsh}}
+    steps:
+      - name: microsandbox and wslc as a standard account with its own folders
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $pw = 'Pr0be!' + [guid]::NewGuid().ToString('N').Substring(0,7)
-          net user rruser $pw /add | Out-Null; New-Item -ItemType Directory C:\rr\npm -Force | Out-Null
+          net user rruser $pw /add | Out-Null; New-Item -ItemType Directory C:\rr\npm, C:\rr\tmp -Force | Out-Null
           npm i --prefix C:\rr\npm microsandbox@0.8.7 2>&1 | Select-Object -Last 1; icacls C:\rr /grant "rruser:(OI)(CI)F" /T | Out-Null
-          $exe = (Get-ChildItem C:\rr\npm -Recurse -Filter msb.exe | Select-Object -First 1).FullName; "exe: $exe"
-          "whoami; whoami /groups | findstr /i 'Administrators Label'; `$env:MSB_HOME='C:\rr\msb'; & '$exe' run --no-tty --no-stdin alpine -- uname -a; `"exit `$LASTEXITCODE`"" | Set-Content C:\rr\t.ps1
+          $exe = (Get-ChildItem C:\rr\npm -Recurse -Filter msb.exe | Select-Object -First 1).FullName
+          @"
+          `$env:TEMP = `$env:TMP = 'C:\rr\tmp'; `$env:USERPROFILE = 'C:\Users\rruser'; `$env:USERNAME = 'rruser'
+          `$env:LOCALAPPDATA = "`$env:USERPROFILE\AppData\Local"; `$env:APPDATA = "`$env:USERPROFILE\AppData\Roaming"
+          whoami; whoami /groups | findstr /i "Administrators Label"
+          & '$exe' run --no-tty --no-stdin alpine -- uname -a; "microsandbox exit `$LASTEXITCODE"
+          & 'C:\Program Files\WSL\wslc.exe' run --rm alpine uname -a; "wslc exit `$LASTEXITCODE"
+          "@ | Set-Content C:\rr\t.ps1
           $cred = [pscredential]::new('rruser', (ConvertTo-SecureString $pw -AsPlainText -Force))
           $p = Start-Process powershell -Credential $cred -LoadUserProfile -WorkingDirectory C:\rr -ArgumentList '-ExecutionPolicy','Bypass','-File','C:\rr\t.ps1' -RedirectStandardOutput C:\rr\out.txt -RedirectStandardError C:\rr\err.txt -PassThru
-          $p | Wait-Process -Timeout 200; Get-Content C:\rr\out.txt, C:\rr\err.txt | Select-Object -Last 20; exit 0
+          $p | Wait-Process -Timeout 240; Get-Content C:\rr\out.txt, C:\rr\err.txt | Select-Object -Last 30; exit 0
